@@ -62,6 +62,14 @@ pub async fn deploy(config: &Config, pre_bumped: Option<AppVersion>) -> Result<A
         }
     }
 
+    // Native projects: check the toolchain before touching the version, so a
+    // missing gradlew or build tool does not leave a bumped, unused build number.
+    // (Expo projects only get android/ from prebuild, so they are checked later.)
+    let is_expo = version::is_expo_project();
+    if !is_expo {
+        preflight_checks(android)?;
+    }
+
     // Step 1: Version bump
     let app_version = match pre_bumped {
         Some(v) => {
@@ -87,7 +95,7 @@ pub async fn deploy(config: &Config, pre_bumped: Option<AppVersion>) -> Result<A
             eas_env.len()
         );
     }
-    if version::is_expo_project() {
+    if is_expo {
         progress::step(2, TOTAL_STEPS, "Running expo prebuild");
         expo_prebuild(&eas_env).await?;
         progress::success("Expo prebuild complete");
@@ -100,7 +108,9 @@ pub async fn deploy(config: &Config, pre_bumped: Option<AppVersion>) -> Result<A
     }
 
     // Preflight and keystore after prebuild so android/ directory exists
-    preflight_checks(android)?;
+    if is_expo {
+        preflight_checks(android)?;
+    }
     ensure_keystore_setup(android).await?;
 
     // Step 3: Build
@@ -133,6 +143,10 @@ pub async fn deploy(config: &Config, pre_bumped: Option<AppVersion>) -> Result<A
     )
     .await?;
     progress::success(&format!("Uploaded (versionCode: {})", version_code));
+    // The signed artifact is only kept around so a *failed* upload can be
+    // retried without rebuilding. Once Play has it, remove it — otherwise the
+    // next deploy offers to re-upload a versionCode the store already has.
+    std::fs::remove_file(&signed_path).ok();
 
     // Step 6: Done
     progress::step(6, TOTAL_STEPS, "Complete");
@@ -378,26 +392,38 @@ async fn ensure_keystore_setup(android: &AndroidConfig) -> Result<()> {
             "2048",
             "-validity",
             "10000",
-            "-storepass",
-            &password,
-            "-keypass",
-            &password,
+            // Passed via env (not argv) so the password never shows up in `ps`.
+            "-storepass:env",
+            "SHIPPER_KS_PASS",
+            "-keypass:env",
+            "SHIPPER_KS_PASS",
             "-dname",
             &format!(
                 "CN={}, OU=Android, O=Android, L=Android, ST=Android, C=US",
                 android.package_name
             ),
         ])
+        .env("SHIPPER_KS_PASS", &password)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
+        // Captured with `output()`: a piped stderr that nobody reads makes
+        // keytool -v fail with a broken pipe.
         .stderr(std::process::Stdio::piped())
-        .status()
+        .output()
         .await
         .context("Failed to run keytool — is JDK installed?")?;
 
     spinner.finish_and_clear();
 
-    if !status.success() {
-        anyhow::bail!("keytool failed to generate keystore");
+    if !status.status.success() {
+        let stderr = String::from_utf8_lossy(&status.stderr);
+        anyhow::bail!("keytool failed to generate keystore: {}", stderr.trim());
+    }
+    // The keystore is the app's signing identity: owner-only, like other keys.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ks_path, std::fs::Permissions::from_mode(0o600))?;
     }
 
     // Save password to the configured password file
@@ -405,13 +431,8 @@ async fn ensure_keystore_setup(android: &AndroidConfig) -> Result<()> {
     if let Some(parent) = pw_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&pw_path, &password)?;
-    // Restrict permissions on the password file
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&pw_path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    // Created owner-only from the start (no window where it is world-readable).
+    crate::utils::secret::write_owner_only(&pw_path, password.as_bytes())?;
 
     println!(
         "  {} Keystore generated: {}",
@@ -477,9 +498,7 @@ fn read_current_version(android: &AndroidConfig) -> Result<AppVersion> {
     if version::is_expo_project() {
         return version::read_expo_version_android(Path::new("app.json"));
     }
-    let gradle_path = Path::new(&android.project_dir)
-        .join("app")
-        .join("build.gradle");
+    let gradle_path = version::gradle_build_file(Path::new(&android.project_dir));
     version::read_gradle_version(&gradle_path)
 }
 
@@ -503,12 +522,13 @@ fn bump_version(config: &Config, android: &AndroidConfig) -> Result<AppVersion> 
         return Ok(v);
     }
 
-    let gradle_path = Path::new(&android.project_dir)
-        .join("app")
-        .join("build.gradle");
+    let gradle_path = version::gradle_build_file(Path::new(&android.project_dir));
 
     if !gradle_path.exists() {
-        anyhow::bail!("build.gradle not found at {}", gradle_path.display());
+        anyhow::bail!(
+            "build.gradle / build.gradle.kts not found at {}",
+            gradle_path.display()
+        );
     }
 
     let mut v = version::read_gradle_version(&gradle_path)?;
@@ -535,7 +555,15 @@ fn resolve_java_home() -> Result<String> {
     )
 }
 
-fn find_compat_java_home() -> Option<String> {
+pub(crate) fn find_compat_java_home() -> Option<String> {
+    // An explicit JAVA_HOME wins when it points at a supported JDK.
+    if let Ok(home) = std::env::var("JAVA_HOME") {
+        if let Some(major) = java_major_version(&home) {
+            if major == "21" || major == "17" {
+                return Some(home);
+            }
+        }
+    }
     // Prefer JDK 21, fall back to 17
     for version in ["21", "17"] {
         if let Some(home) = try_java_home(version) {
@@ -568,6 +596,7 @@ fn try_java_home(major: &str) -> Option<String> {
     {
         let candidates = [
             format!("/usr/lib/jvm/java-{}-openjdk-amd64", major),
+            format!("/usr/lib/jvm/java-{}-openjdk-arm64", major),
             format!("/usr/lib/jvm/java-{}-openjdk", major),
             format!("/usr/lib/jvm/temurin-{}", major),
             format!("/usr/lib/jvm/java-{}", major),
@@ -583,11 +612,7 @@ fn try_java_home(major: &str) -> Option<String> {
 }
 
 /// Read the major Java version from `$JAVA_HOME/release` (e.g. "21" from JAVA_VERSION="21.0.4").
-///
-/// Only used by the macOS `try_java_home` branch (which verifies the version
-/// returned by `/usr/libexec/java_home`); on other targets it would be dead code.
-#[cfg(target_os = "macos")]
-fn java_major_version(java_home: &str) -> Option<String> {
+pub(crate) fn java_major_version(java_home: &str) -> Option<String> {
     let release = std::fs::read_to_string(std::path::Path::new(java_home).join("release")).ok()?;
     for line in release.lines() {
         if line.starts_with("JAVA_VERSION=") {
@@ -690,19 +715,22 @@ async fn build_apk(android: &AndroidConfig) -> Result<PathBuf> {
         .into());
     }
 
-    let apk_path = project_dir
+    // Gradle names the output `app-release-unsigned.apk` when the release
+    // build type has no signingConfig, and `app-release.apk` when it does.
+    let release_dir = project_dir
         .join("app")
         .join("build")
         .join("outputs")
         .join("apk")
-        .join("release")
-        .join("app-release-unsigned.apk");
-
-    if !apk_path.exists() {
-        anyhow::bail!("APK not found at: {}", apk_path.display());
+        .join("release");
+    let candidates = [
+        release_dir.join("app-release-unsigned.apk"),
+        release_dir.join("app-release.apk"),
+    ];
+    match candidates.iter().find(|p| p.exists()) {
+        Some(p) => Ok(p.clone()),
+        None => anyhow::bail!("APK not found in: {}", release_dir.display()),
     }
-
-    Ok(apk_path)
 }
 
 // ─── Signing ─────────────────────────────────────────────────────────────────

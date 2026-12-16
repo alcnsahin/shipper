@@ -411,19 +411,26 @@ async fn pod_install(ios_dir: &Path) -> Result<()> {
 /// Scan the actual ios/ directory for the workspace and scheme after prebuild.
 /// Returns (resolved_workspace, resolved_scheme) — corrects casing issues in shipper.toml.
 fn resolve_build_config(ios: &IosConfig) -> (Option<String>, String) {
-    // Find real workspace by scanning ios/ (handles case mismatches on macOS)
-    let actual_workspace = scan_for_xcworkspace().or_else(|| ios.workspace.clone());
+    // Use the configured workspace when it exists as written; otherwise scan
+    // the iOS directory for the real one (handles case mismatches after
+    // `expo prebuild`). Previously the scan always won and only looked at
+    // `ios/`, ignoring a workspace configured elsewhere.
+    let ios_dir = resolve_ios_dir(ios);
+    let configured = ios.workspace.clone().filter(|ws| Path::new(ws).exists());
+    let actual_workspace = configured
+        .or_else(|| scan_for_xcworkspace(&ios_dir))
+        .or_else(|| ios.workspace.clone());
 
     let scheme = match &actual_workspace {
-        Some(ws) => find_scheme_in_workspace(ws, &ios.scheme).unwrap_or_else(|| ios.scheme.clone()),
+        Some(_) => find_scheme_in_dir(&ios_dir, &ios.scheme).unwrap_or_else(|| ios.scheme.clone()),
         None => ios.scheme.clone(),
     };
 
     (actual_workspace, scheme)
 }
 
-fn scan_for_xcworkspace() -> Option<String> {
-    for entry in std::fs::read_dir("ios").ok()?.flatten() {
+fn scan_for_xcworkspace(ios_dir: &Path) -> Option<String> {
+    for entry in std::fs::read_dir(ios_dir).ok()?.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("xcworkspace") {
             return Some(path.to_string_lossy().to_string());
@@ -432,10 +439,10 @@ fn scan_for_xcworkspace() -> Option<String> {
     None
 }
 
-fn find_scheme_in_workspace(_workspace: &str, configured_scheme: &str) -> Option<String> {
+fn find_scheme_in_dir(ios_dir: &Path, configured_scheme: &str) -> Option<String> {
     // Expo puts .xcscheme inside the .xcodeproj, not the .xcworkspace.
     // Scan all .xcworkspace and .xcodeproj dirs in ios/ (skip Pods and xcuserdata).
-    let schemes = collect_shared_schemes();
+    let schemes = collect_shared_schemes(ios_dir);
 
     if schemes.is_empty() {
         return None;
@@ -458,9 +465,9 @@ fn find_scheme_in_workspace(_workspace: &str, configured_scheme: &str) -> Option
 
 /// Collect all shared scheme names from ios/*.xcworkspace and ios/*.xcodeproj
 /// (xcshareddata/xcschemes only — skips Pods and per-user xcuserdata).
-fn collect_shared_schemes() -> Vec<String> {
+fn collect_shared_schemes(ios_dir: &Path) -> Vec<String> {
     let mut schemes = Vec::new();
-    let ios_entries = match std::fs::read_dir("ios") {
+    let ios_entries = match std::fs::read_dir(ios_dir) {
         Ok(e) => e,
         Err(_) => return schemes,
     };
@@ -507,9 +514,7 @@ async fn ensure_signing_setup(ios: &IosConfig, project_name: &str) -> Result<()>
     }
 
     // Project-scoped: ~/.shipper/{project_name}/ios/keys/
-    let shipper_dir = dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("~"))
-        .join(".shipper")
+    let shipper_dir = crate::config::shipper_home()
         .join(project_name)
         .join("ios")
         .join("keys");
@@ -1015,6 +1020,11 @@ async fn export_ipa(
     team_id: &str,
 ) -> Result<PathBuf> {
     let export_path = PathBuf::from(&ios.build_dir).join("ipa");
+    // A stale .ipa from an earlier export would otherwise be picked up by
+    // `find_ipa` if this export produced a differently named file.
+    if export_path.exists() {
+        std::fs::remove_dir_all(&export_path).ok();
+    }
 
     let export_plist =
         generate_export_plist(ios, provisioning_profile, code_sign_identity, team_id);

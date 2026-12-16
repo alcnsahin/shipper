@@ -1,11 +1,11 @@
 use crate::utils::secret::Secret;
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 // ─── Global config: ~/.shipper/config.toml ───────────────────────────────────
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize, Default)]
 pub struct GlobalConfig {
     #[serde(default)]
     pub global: GlobalSection,
@@ -13,7 +13,7 @@ pub struct GlobalConfig {
     pub notifications: Option<Notifications>,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize, Default)]
 pub struct GlobalSection {
     #[serde(default)]
     pub notify: Vec<String>,
@@ -28,13 +28,13 @@ fn default_log_level() -> String {
     "info".to_string()
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct Credentials {
     pub apple: Option<AppleCredentials>,
     pub google: Option<GoogleCredentials>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AppleCredentials {
     pub team_id: String,
     pub key_id: String,
@@ -42,17 +42,17 @@ pub struct AppleCredentials {
     pub key_path: String,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct GoogleCredentials {
     pub service_account: String,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize, Default)]
 pub struct Notifications {
     pub telegram: Option<TelegramConfig>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct TelegramConfig {
     pub bot_token_path: String,
     pub chat_id: String,
@@ -60,7 +60,7 @@ pub struct TelegramConfig {
 
 // ─── Project config: ./shipper.toml ──────────────────────────────────────────
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
     pub project: ProjectSection,
@@ -69,13 +69,13 @@ pub struct ProjectConfig {
     pub versioning: Option<VersioningConfig>,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectSection {
     pub name: String,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct IosConfig {
     pub workspace: Option<String>,
@@ -118,7 +118,7 @@ fn default_build_profile() -> String {
     "production".to_string()
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct AndroidConfig {
     pub project_dir: String,
@@ -158,7 +158,7 @@ fn default_build_type() -> String {
     "bundle".to_string() // "bundle" = AAB, "apk" = APK
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct VersioningConfig {
     #[serde(default = "default_strategy")]
@@ -330,11 +330,19 @@ impl Config {
     }
 }
 
-pub fn global_config_path() -> PathBuf {
+/// Root of shipper's own state: `~/.shipper` by default. `SHIPPER_HOME`
+/// overrides it (useful for tests and for running isolated instances).
+pub fn shipper_home() -> PathBuf {
+    if let Some(dir) = std::env::var_os("SHIPPER_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("~"))
         .join(".shipper")
-        .join("config.toml")
+}
+
+pub fn global_config_path() -> PathBuf {
+    shipper_home().join("config.toml")
 }
 
 /// Load `~/.shipper/config.toml` or fall back to a default config.
@@ -347,25 +355,26 @@ pub fn load_global_or_default() -> GlobalConfig {
     load_global_config().unwrap_or_default()
 }
 
-fn load_global_config() -> Result<GlobalConfig> {
+/// Read and parse `~/.shipper/config.toml`. A missing file is not an error
+/// (returns the default config); a malformed one is.
+pub fn load_global_config() -> Result<GlobalConfig> {
     let path = global_config_path();
     if !path.exists() {
         return Ok(GlobalConfig::default());
     }
     let content = std::fs::read_to_string(&path)
         .with_context(|| format!("Failed to read {}", path.display()))?;
-    toml::from_str(&content).with_context(|| format!("Failed to parse {}", path.display()))
+    parse_global_config(&content).with_context(|| format!("Failed to parse {}", path.display()))
 }
 
-fn load_project_config() -> Result<ProjectConfig> {
-    let path = PathBuf::from("shipper.toml");
-    if !path.exists() {
-        anyhow::bail!(
-            "shipper.toml not found in current directory.\nRun `shipper init` to create one."
-        );
-    }
-    let content = std::fs::read_to_string(&path).context("Failed to read shipper.toml")?;
-    let config: ProjectConfig = toml::from_str(&content).context("Failed to parse shipper.toml")?;
+/// Parse the text of a global config file.
+pub fn parse_global_config(text: &str) -> Result<GlobalConfig> {
+    Ok(toml::from_str(text)?)
+}
+
+/// Parse *and* semantically validate the text of a `shipper.toml`.
+pub fn parse_project_config(text: &str) -> Result<ProjectConfig> {
+    let config: ProjectConfig = toml::from_str(text).context("Failed to parse shipper.toml")?;
 
     let errors = config.validate();
     if !errors.is_empty() {
@@ -374,14 +383,28 @@ fn load_project_config() -> Result<ProjectConfig> {
             errors.join("\n  • ")
         );
     }
-
     Ok(config)
 }
 
-/// Parse and validate shipper.toml without running a deploy.
-/// Returns `(config, warnings)` on success; errors on parse/validation failure.
-pub(crate) fn validate_project_config() -> Result<ProjectConfig> {
-    load_project_config()
+fn load_project_config() -> Result<ProjectConfig> {
+    load_project_config_at(std::path::Path::new("."))
+}
+
+/// Load and validate `<dir>/shipper.toml`.
+pub fn load_project_config_at(dir: &std::path::Path) -> Result<ProjectConfig> {
+    let path = dir.join("shipper.toml");
+    if !path.exists() {
+        anyhow::bail!(
+            "shipper.toml not found in {}.\nRun `shipper init` to create one.",
+            if dir == std::path::Path::new(".") {
+                "current directory".to_string()
+            } else {
+                dir.display().to_string()
+            }
+        );
+    }
+    let content = std::fs::read_to_string(&path).context("Failed to read shipper.toml")?;
+    parse_project_config(&content)
 }
 
 /// Expand ~ in paths

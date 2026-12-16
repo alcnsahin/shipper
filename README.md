@@ -9,7 +9,8 @@ No EAS. No Fastlane. No GitHub Actions. No cloud build services. No Ruby. No YAM
 ```bash
 shipper deploy ios        # Build → Sign → TestFlight
 shipper deploy android    # Build → Sign → Play Store
-shipper deploy all        # Both, sequentially
+shipper deploy all        # Both, in parallel
+shipper web               # The same, from a local web UI
 ```
 
 Expo-aware: detects `app.json` and runs `expo prebuild` automatically.
@@ -83,7 +84,7 @@ cargo build --release
 sudo mv target/release/shipper /usr/local/bin/
 ```
 
-Requires Rust 1.75+. Install via [rustup.rs](https://rustup.rs).
+Requires Rust 1.88+. Install via [rustup.rs](https://rustup.rs).
 
 ---
 
@@ -100,6 +101,23 @@ nano ~/.shipper/config.toml
 # 3. Ship
 shipper deploy ios
 ```
+
+### Web UI (optional)
+
+Prefer clicking to typing? Everything above is also available in a local web
+interface — project setup, validation, deploys with a live log (prompts are
+answered in the browser), `shipper.toml` and global config editors, key
+upload, deploy history and a toolchain check:
+
+```bash
+shipper web               # start in this terminal and open the browser
+shipper service start     # or keep it running in the background
+shipper service install   # start it automatically at login
+```
+
+It listens on `127.0.0.1:7878` only and every request needs the access token
+printed by these commands. Both ways share the same config files, so you can
+switch between terminal and browser at any time. See [docs/web.md](docs/web.md).
 
 ### `shipper init`
 
@@ -224,7 +242,7 @@ shipper deploy ios
 ├─ 5. xcodebuild -export      → build/shipper/ipa/*.ipa
 ├─ 6. xcrun altool upload     → App Store Connect / TestFlight
 ├─ 7. Poll processing state   → wait for VALID
-└─ 8. Notify                  → Telegram / Slack
+└─ 8. Notify                  → Telegram
 ```
 
 **Prerequisites:** macOS, Xcode, CocoaPods (for Expo/React Native projects)

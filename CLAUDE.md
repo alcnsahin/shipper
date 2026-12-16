@@ -11,19 +11,22 @@ App Store (TestFlight) and Google Play Store from a developer's Mac.
 - **Notifications:** Telegram
 - **Out of scope:** backend deployment, cloud build services, CI orchestration
 
-Never propose backend, server, or cloud-build features. All work focuses on
+Never propose backend, server, or cloud-build features (the local web UI in
+`src/web/` is a front-end for this machine only, not a hosted service). All work focuses on
 mobile store submissions driven entirely from the local machine.
 
 ## Layout
 
-- `src/main.rs` — clap CLI entry, `deploy {ios|android|all}` and `init`
+- `src/main.rs` — clap CLI entry: `deploy {ios|android|all}`, `init`, `validate`, `web`, `service`, `doctor`
 - `src/commands/` — top-level command runners (`deploy`, `init`)
 - `src/platforms/` — build pipelines (`ios.rs`, `android.rs`)
 - `src/stores/` — upload clients (`appstore.rs`, `playstore.rs`)
 - `src/utils/` — `credentials`, `logger`, `notifier`, `progress`, `version`
 - `src/config.rs` — `~/.shipper/config.toml` + per-project `shipper.toml`
+- `src/store.rs` — JSON files under `~/.shipper` (deploy history, web project list)
+- `src/web/` — optional local web UI (`axum`, bound to 127.0.0.1, token auth); deploys run the same binary as a child process. Static assets in `src/web/assets/` are embedded at compile time. See `docs/web.md`
 - `src/error.rs` — error types
-- `docs/` — `architecture.md`, `ios-pipeline.md`, `ios-code-signing.md`, `setup.md`, `release.md`
+- `docs/` — `architecture.md`, `ios-pipeline.md`, `ios-code-signing.md`, `setup.md`, `release.md`, `web.md`
 
 ## Conventions
 

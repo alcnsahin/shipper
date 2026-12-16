@@ -1,16 +1,49 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use console::style;
 use std::path::Path;
 use std::time::Instant;
 use tracing::{error, info};
 
-use crate::config::{Config, GlobalConfig};
+use crate::config::{Config, GlobalConfig, ProjectConfig};
 use crate::platforms::{android, ios};
+use crate::store::PlatformResult;
 use crate::utils::credentials::migrate_stray_credentials;
 use crate::utils::lock::DeployLock;
 use crate::utils::notifier::{notify, DeployResult};
 use crate::utils::version::{self, AppVersion};
 use crate::DeployTarget;
+
+/// Platforms a target resolves to. `all` means "every platform configured in
+/// shipper.toml" — a project with only `[android]` no longer fails (and no
+/// longer bumps the iOS build number) when run with `deploy all`.
+fn resolve_platforms(target: &DeployTarget, config: &Config) -> Result<Vec<&'static str>> {
+    match target {
+        DeployTarget::Ios => Ok(vec!["ios"]),
+        DeployTarget::Android => Ok(vec!["android"]),
+        DeployTarget::All => {
+            let mut platforms = Vec::new();
+            if config.project.ios.is_some() {
+                platforms.push("ios");
+            }
+            if config.project.android.is_some() {
+                platforms.push("android");
+            }
+            if platforms.is_empty() {
+                anyhow::bail!("shipper.toml has neither an [ios] nor an [android] section");
+            }
+            if platforms.len() == 1 {
+                println!(
+                    "  {} Only [{}] is configured — deploying {} only",
+                    style("i").dim(),
+                    platforms[0],
+                    platforms[0]
+                );
+                println!();
+            }
+            Ok(platforms)
+        }
+    }
+}
 
 /// Show what a deploy would do without executing anything.
 pub fn dry_run(target: DeployTarget, global: GlobalConfig) -> Result<()> {
@@ -24,27 +57,14 @@ pub fn dry_run(target: DeployTarget, global: GlobalConfig) -> Result<()> {
     );
     println!();
 
-    let platforms: Vec<&str> = match target {
-        DeployTarget::Ios => vec!["ios"],
-        DeployTarget::Android => vec!["android"],
-        DeployTarget::All => vec!["ios", "android"],
-    };
+    let platforms = resolve_platforms(&target, &config)?;
 
     for platform in &platforms {
         match *platform {
             "ios" => {
                 let ios = config.ios_config()?;
                 let _apple = config.apple_credentials()?;
-                let version = if version::is_expo_project() {
-                    version::read_expo_version(std::path::Path::new("app.json"))?
-                } else {
-                    let ios_dir = ios
-                        .workspace
-                        .as_deref()
-                        .and_then(|w| std::path::Path::new(w).parent())
-                        .unwrap_or(std::path::Path::new("ios"));
-                    find_and_read_ios_version(ios_dir)?
-                };
+                let version = read_current_version(Path::new("."), &config.project, "ios")?;
                 println!("  iOS:");
                 println!("    App:       {}", ios.bundle_id);
                 println!(
@@ -67,13 +87,7 @@ pub fn dry_run(target: DeployTarget, global: GlobalConfig) -> Result<()> {
             "android" => {
                 let android = config.android_config()?;
                 let _google = config.google_credentials()?;
-                let version = if version::is_expo_project() {
-                    version::read_expo_version_android(std::path::Path::new("app.json"))?
-                } else {
-                    let gradle =
-                        std::path::Path::new(&android.project_dir).join("app/build.gradle");
-                    version::read_gradle_version(&gradle)?
-                };
+                let version = read_current_version(Path::new("."), &config.project, "android")?;
                 println!("  Android:");
                 println!("    Package:   {}", android.package_name);
                 println!(
@@ -101,6 +115,50 @@ pub fn dry_run(target: DeployTarget, global: GlobalConfig) -> Result<()> {
     println!("  {} No changes made (dry run)", style("i").dim());
 
     Ok(())
+}
+
+/// Read the current version of `platform` ("ios" / "android") for the project
+/// rooted at `root` — app.json for Expo, Info.plist / build.gradle otherwise.
+/// Shared by `--dry-run` and the web UI.
+pub fn read_current_version(
+    root: &Path,
+    project: &ProjectConfig,
+    platform: &str,
+) -> Result<AppVersion> {
+    let expo = version::is_expo_project_at(root);
+    match platform {
+        "ios" => {
+            let ios = project
+                .ios
+                .as_ref()
+                .context("Missing [ios] section in shipper.toml")?;
+            if expo {
+                version::read_expo_version(&root.join("app.json"))
+            } else {
+                let ios_dir = ios
+                    .workspace
+                    .as_deref()
+                    .or(ios.project.as_deref())
+                    .and_then(|w| Path::new(w).parent())
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("ios"));
+                find_and_read_ios_version(&root.join(ios_dir))
+            }
+        }
+        "android" => {
+            let android = project
+                .android
+                .as_ref()
+                .context("Missing [android] section in shipper.toml")?;
+            if expo {
+                version::read_expo_version_android(&root.join("app.json"))
+            } else {
+                let gradle = version::gradle_build_file(&root.join(&android.project_dir));
+                version::read_gradle_version(&gradle)
+            }
+        }
+        other => anyhow::bail!("unknown platform {other}"),
+    }
 }
 
 /// Find and read iOS version from Info.plist in the given directory.
@@ -131,6 +189,8 @@ fn find_and_read_ios_version(ios_dir: &std::path::Path) -> Result<AppVersion> {
 
 pub async fn run(target: DeployTarget, global: GlobalConfig) -> Result<()> {
     let config = Config::with_global(global)?;
+    let platforms = resolve_platforms(&target, &config)?;
+    let started_at = crate::store::now_rfc3339();
 
     // Prevent concurrent deploys for the same project.
     let _lock = DeployLock::acquire(&config.project.project.name)?;
@@ -145,15 +205,67 @@ pub async fn run(target: DeployTarget, global: GlobalConfig) -> Result<()> {
         .map(|a| a.keystore_path.as_str());
     migrate_stray_credentials(&config.project.project.name, android_ks_path)?;
 
+    let (outcome, results) = match platforms.as_slice() {
+        ["ios"] => {
+            let (res, rec) = deploy_ios(&config, None).await;
+            (res, vec![rec])
+        }
+        ["android"] => {
+            let (res, rec) = deploy_android(&config, None).await;
+            (res, vec![rec])
+        }
+        _ => deploy_all(&config).await,
+    };
+
+    let mut args = vec!["deploy".to_string(), target_name(&target).to_string()];
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        args.push("--verbose".into());
+    }
+    crate::store::record_deploy_results(&config.project.project.name, args, &started_at, &results);
+    outcome
+}
+
+fn target_name(target: &DeployTarget) -> &'static str {
     match target {
-        DeployTarget::Ios => deploy_ios(&config, None).await,
-        DeployTarget::Android => deploy_android(&config, None).await,
-        DeployTarget::All => deploy_all(&config).await,
+        DeployTarget::Ios => "ios",
+        DeployTarget::Android => "android",
+        DeployTarget::All => "all",
     }
 }
 
 /// Bump versions for both platforms, then run iOS and Android in parallel.
-async fn deploy_all(config: &Config) -> Result<()> {
+async fn deploy_all(config: &Config) -> (Result<()>, Vec<PlatformResult>) {
+    match bump_for_parallel(config) {
+        Ok((ios_version, android_version)) => {
+            println!(
+                "  {} Running iOS and Android pipelines in parallel",
+                style("⇉").cyan().bold()
+            );
+            println!();
+
+            let ((ios_result, ios_rec), (android_result, android_rec)) = tokio::join!(
+                deploy_ios(config, ios_version),
+                deploy_android(config, android_version),
+            );
+            let records = vec![ios_rec, android_rec];
+
+            // Report both results. If either failed, return an error.
+            let outcome = match (ios_result, android_result) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+                (Err(ie), Err(ae)) => Err(anyhow::anyhow!(
+                    "Both platforms failed:\n  iOS: {ie}\n  Android: {ae}"
+                )),
+            };
+            (outcome, records)
+        }
+        Err(e) => (Err(e), Vec::new()),
+    }
+}
+
+/// For Expo projects both platforms share app.json, so bump both build
+/// numbers up-front (sequentially) before the pipelines run in parallel.
+fn bump_for_parallel(config: &Config) -> Result<(Option<AppVersion>, Option<AppVersion>)> {
     // Bump versions sequentially to avoid race on shared app.json (Expo)
     // or just to have clean version state before parallel builds.
     let auto_increment = config
@@ -180,26 +292,18 @@ async fn deploy_all(config: &Config) -> Result<()> {
         // No shared state, so let each deploy handle its own bump.
         (None, None)
     };
+    Ok((ios_version, android_version))
+}
 
-    println!(
-        "  {} Running iOS and Android pipelines in parallel",
-        style("⇉").cyan().bold()
-    );
-    println!();
-
-    let (ios_result, android_result) = tokio::join!(
-        deploy_ios(config, ios_version),
-        deploy_android(config, android_version),
-    );
-
-    // Report both results. If either failed, return an error.
-    match (&ios_result, &android_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(_), Ok(())) => ios_result,
-        (Ok(()), Err(_)) => android_result,
-        (Err(ie), Err(ae)) => {
-            anyhow::bail!("Both platforms failed:\n  iOS: {ie}\n  Android: {ae}")
-        }
+fn to_record(result: &DeployResult, elapsed: std::time::Duration) -> PlatformResult {
+    PlatformResult {
+        platform: result.platform.clone(),
+        success: result.success,
+        version: result.version.clone(),
+        build_number: result.build_number.clone(),
+        destination: result.destination.clone(),
+        error: result.error.clone(),
+        elapsed_secs: elapsed.as_secs(),
     }
 }
 
@@ -208,7 +312,10 @@ async fn deploy_all(config: &Config) -> Result<()> {
     skip_all,
     fields(platform = "ios", app = %config.project.project.name),
 )]
-async fn deploy_ios(config: &Config, pre_bumped: Option<AppVersion>) -> Result<()> {
+async fn deploy_ios(
+    config: &Config,
+    pre_bumped: Option<AppVersion>,
+) -> (Result<()>, PlatformResult) {
     let app_name = &config.project.project.name;
     let started = Instant::now();
 
@@ -242,8 +349,8 @@ async fn deploy_ios(config: &Config, pre_bumped: Option<AppVersion>) -> Result<(
                 success: true,
                 error: None,
             };
-            notify(config, &result).await.ok(); // Non-fatal
-            Ok(())
+            notify_best_effort(config, &result).await;
+            (Ok(()), to_record(&result, elapsed))
         }
         Err(e) => {
             error!(
@@ -264,8 +371,8 @@ async fn deploy_ios(config: &Config, pre_bumped: Option<AppVersion>) -> Result<(
                 success: false,
                 error: Some(e.to_string()),
             };
-            notify(config, &result).await.ok();
-            Err(e)
+            notify_best_effort(config, &result).await;
+            (Err(e), to_record(&result, started.elapsed()))
         }
     }
 }
@@ -275,7 +382,10 @@ async fn deploy_ios(config: &Config, pre_bumped: Option<AppVersion>) -> Result<(
     skip_all,
     fields(platform = "android", app = %config.project.project.name),
 )]
-async fn deploy_android(config: &Config, pre_bumped: Option<AppVersion>) -> Result<()> {
+async fn deploy_android(
+    config: &Config,
+    pre_bumped: Option<AppVersion>,
+) -> (Result<()>, PlatformResult) {
     let app_name = &config.project.project.name;
     let track = config
         .project
@@ -327,8 +437,8 @@ async fn deploy_android(config: &Config, pre_bumped: Option<AppVersion>) -> Resu
                 success: true,
                 error: None,
             };
-            notify(config, &result).await.ok();
-            Ok(())
+            notify_best_effort(config, &result).await;
+            (Ok(()), to_record(&result, elapsed))
         }
         Err(e) => {
             error!(
@@ -350,9 +460,20 @@ async fn deploy_android(config: &Config, pre_bumped: Option<AppVersion>) -> Resu
                 success: false,
                 error: Some(e.to_string()),
             };
-            notify(config, &result).await.ok();
-            Err(e)
+            notify_best_effort(config, &result).await;
+            (Err(e), to_record(&result, started.elapsed()))
         }
+    }
+}
+
+/// Notifications never fail a deploy, but a failure is worth a warning.
+async fn notify_best_effort(config: &Config, result: &DeployResult) {
+    if let Err(e) = notify(config, result).await {
+        println!(
+            "  {} Notification failed: {}",
+            style("!").yellow().bold(),
+            e
+        );
     }
 }
 

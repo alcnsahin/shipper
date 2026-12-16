@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>shipper</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div id="app" class="layout">
+    <aside class="sidebar">
+      <a class="brand" href="#/">
+        <img src="/favicon.svg" alt="" width="28" height="28">
+        <span>shipper</span>
+        <small id="version"></small>
+      </a>
+      <nav id="nav"></nav>
+      <div class="sidebar-foot">
+        <select id="lang" aria-label="Language">
+          <option value="tr">Türkçe</option>
+          <option value="en">English</option>
+        </select>
+      </div>
+    </aside>
+    <main id="main" class="main" tabindex="-1"></main>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

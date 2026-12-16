@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is absent.
 
 ### Changed
+- Dependencies updated: reqwest 0.13 (rustls, no OpenSSL), toml 1.0,
+  jsonwebtoken 12, which 8, indicatif 0.18, console 0.16, dirs 7,
+  thiserror 2. `chrono` (unmaintained advisory) replaced by `time`;
+  the `number_prefix` advisory is gone, so CI no longer ignores
+  RUSTSEC-2025-0119. Minimum Rust version is now 1.88.
+
 - Store API calls now go through `stores::http::send_with_retry`, a
   bounded exponential-backoff helper (3 attempts, 500ms → 5s cap) that
   retries on network errors, `408`, `429`, and `5xx`, and maps terminal
@@ -68,6 +74,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unused `version` (marketing) parameter on `appstore::poll_build_processing`.
 
 ### Added
+- **Web UI** (`shipper web`): a local browser interface with the same
+  capabilities as the CLI — add projects (with a folder picker), `init`
+  form pre-filled from the project, validation report, `deploy
+  ios|android|all` with dry-run/verbose, live log with colours, answering
+  prompts from the browser (optionally hidden), cancel (stops xcodebuild /
+  Gradle too), `shipper.toml` and `~/.shipper/config.toml` editors that
+  validate before saving and keep a `.bak`, key upload with `chmod 600`,
+  Telegram test message, deploy history with logs and per-platform results,
+  stale lock cleanup, Turkish and English. Listens on `127.0.0.1:7878`,
+  every API call needs the token in `~/.shipper/web/token`, strict CSP.
+  Deploys run the real CLI as a child process, so both paths share code.
+  See `docs/web.md`.
+- `shipper service start|stop|restart|status|install|uninstall`: run the web
+  UI in the background, or at login via launchd (macOS) / systemd --user
+  (Linux).
+- `shipper doctor`: checks the toolchain (Xcode, CocoaPods, JDK, Android SDK,
+  Node/EAS…).
+- Deploy history in `~/.shipper/history/` (JSON + log), including deploys
+  started from the terminal. Projects and settings of the web UI are plain
+  JSON in `~/.shipper/web/` — no database.
+
 - Automatic draft-release fallback for brand-new apps. A "draft app"
   with no published release rejects any non-draft track release with
   HTTP 400 ("Only releases with status draft may be created on draft
@@ -100,6 +127,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registries, warn on duplicate versions).
 
 ### Fixed
+- Deploy lock: two deploys of the same project could both acquire the lock
+  (check-then-write race); now an atomic create.
+- Android: a signed artifact from an earlier run was re-uploaded instead of
+  the new build; it is now removed after upload.
+- Android: the keystore password was passed to `keytool` on the command line
+  (visible in `ps`) and the password file was world-readable; generating a
+  keystore always failed with a broken pipe (`keytool -v` wrote to a closed
+  stderr). The new keystore is now `chmod 600`.
+- Android: APKs were uploaded to the bundles endpoint; APK path fallback
+  (`app-release.apk`), Gradle Kotlin DSL (`build.gradle.kts`) support,
+  `JAVA_HOME` now honoured first, Linux arm64 JDK detection, Play upload
+  timeout scaled with file size (was a fixed 5 minutes).
+- Android: preflight checks (gradlew, SDK, signing tools) now run before the
+  version bump, so a missing tool no longer burns a build number.
+- iOS: TestFlight group names were not URL-encoded; a stale `.ipa` from an
+  earlier export could be uploaded; the workspace scan ignored the configured
+  workspace and assumed `ios/`.
+- `deploy all` failed when only one platform was configured (and bumped the
+  missing one); it now deploys the configured platforms.
+- `validate` reported a broken `~/.shipper/config.toml` as OK and missed
+  missing key files / insecure permissions.
+- Telegram: success notifications were always rejected (unescaped
+  MarkdownV2 characters); the bot token could appear in error messages;
+  notification failures were silent.
+- `init`: values were written without TOML escaping; invalid track/build
+  type were accepted; Expo scheme names were not sanitised; a commented-out
+  section was treated as configured; adding iOS later did not add
+  `[credentials.apple]`; Gradle `.kts` signing configs were ignored;
+  `storeFile` paths were resolved against the wrong directory.
+
 - Play Store `edits:commit` now sends an explicit `Content-Length: 0`
   header. The commit request has no body, and reqwest omits
   `Content-Length` for body-less POSTs, which Google's frontend rejected

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use regex::Regex;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct AppVersion {
@@ -146,22 +146,39 @@ fn replace_plist_string(content: &str, key: &str, value: &str) -> String {
 
 // ─── Android native (build.gradle) ───────────────────────────────────────────
 
+/// The app module's Gradle build file under `project_dir` — `app/build.gradle`
+/// (Groovy) or `app/build.gradle.kts` (Kotlin DSL). Returns the Groovy path
+/// when neither exists so error messages point at the conventional file.
+pub fn gradle_build_file(project_dir: &Path) -> PathBuf {
+    let groovy = project_dir.join("app").join("build.gradle");
+    let kts = project_dir.join("app").join("build.gradle.kts");
+    if !groovy.exists() && kts.exists() {
+        kts
+    } else {
+        groovy
+    }
+}
+
+// Matches both Groovy (`versionCode 42`) and Kotlin DSL (`versionCode = 42`).
+const VERSION_CODE_RE: &str = r"(versionCode\s*=?\s*)(\d+)";
+const VERSION_NAME_RE: &str = r#"(versionName\s*=?\s*)"([^"]+)""#;
+
 pub fn read_gradle_version(gradle_path: &Path) -> Result<AppVersion> {
     let content = std::fs::read_to_string(gradle_path)
         .with_context(|| format!("Failed to read {}", gradle_path.display()))?;
 
-    let version_code_re = Regex::new(r"versionCode\s+(\d+)").unwrap();
-    let version_name_re = Regex::new(r#"versionName\s+"([^"]+)""#).unwrap();
+    let version_code_re = Regex::new(VERSION_CODE_RE).unwrap();
+    let version_name_re = Regex::new(VERSION_NAME_RE).unwrap();
 
     let build_number = version_code_re
         .captures(&content)
-        .and_then(|c| c.get(1))
+        .and_then(|c| c.get(2))
         .and_then(|m| m.as_str().parse::<u32>().ok())
         .unwrap_or(1);
 
     let version_name = version_name_re
         .captures(&content)
-        .and_then(|c| c.get(1))
+        .and_then(|c| c.get(2))
         .map(|m| m.as_str().to_string())
         .unwrap_or_else(|| "1.0.0".to_string());
 
@@ -174,8 +191,8 @@ pub fn read_gradle_version(gradle_path: &Path) -> Result<AppVersion> {
 pub fn write_gradle_version(gradle_path: &Path, version: &AppVersion) -> Result<()> {
     let content = std::fs::read_to_string(gradle_path)?;
 
-    let code_re = Regex::new(r"(versionCode\s+)\d+").unwrap();
-    let name_re = Regex::new(r#"(versionName\s+)"[^"]+""#).unwrap();
+    let code_re = Regex::new(VERSION_CODE_RE).unwrap();
+    let name_re = Regex::new(VERSION_NAME_RE).unwrap();
 
     let updated = code_re
         .replace(&content, format!("${{1}}{}", version.build_number))
@@ -191,10 +208,16 @@ pub fn write_gradle_version(gradle_path: &Path, version: &AppVersion) -> Result<
 // ─── Project type detection ───────────────────────────────────────────────────
 
 pub fn is_expo_project() -> bool {
-    Path::new("app.json").exists()
-        && std::fs::read_to_string("app.json")
-            .map(|s| s.contains("\"expo\""))
-            .unwrap_or(false)
+    is_expo_project_at(Path::new("."))
+}
+
+/// Whether `dir` holds an Expo project (an `app.json` with an `expo` key).
+pub fn is_expo_project_at(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("app.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .map(|v| v.get("expo").is_some())
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -261,6 +284,38 @@ mod tests {
 
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("applicationId \"com.example\""));
+    }
+
+    #[test]
+    fn gradle_kts_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let path = app.join("build.gradle.kts");
+        std::fs::write(
+            &path,
+            "android {\n    defaultConfig {\n        versionCode = 7\n        versionName = \"2.1.0\"\n    }\n}\n",
+        )
+        .unwrap();
+        assert_eq!(gradle_build_file(dir.path()), path);
+
+        let mut v = read_gradle_version(&path).unwrap();
+        assert_eq!((v.build_number, v.version_name.as_str()), (7, "2.1.0"));
+        v.bump_build();
+        write_gradle_version(&path, &v).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("versionCode = 8"), "{content}");
+        assert!(content.contains("versionName = \"2.1.0\""), "{content}");
+    }
+
+    #[test]
+    fn expo_detection_requires_expo_key() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_expo_project_at(dir.path()));
+        std::fs::write(dir.path().join("app.json"), r#"{"name":"plain"}"#).unwrap();
+        assert!(!is_expo_project_at(dir.path()));
+        std::fs::write(dir.path().join("app.json"), r#"{"expo":{"name":"x"}}"#).unwrap();
+        assert!(is_expo_project_at(dir.path()));
     }
 
     #[test]

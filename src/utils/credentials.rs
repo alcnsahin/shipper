@@ -118,9 +118,7 @@ pub fn project_ios_keys_dir(project_name: &str) -> PathBuf {
 }
 
 fn shipper_home() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("~"))
-        .join(".shipper")
+    crate::config::shipper_home()
 }
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────

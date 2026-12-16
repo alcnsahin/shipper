@@ -63,6 +63,49 @@ impl fmt::Display for Secret {
     }
 }
 
+/// Write `contents` to `path`, creating the file with owner-only permissions
+/// (`0600` on Unix) from the start, so there is no window in which the
+/// secret is readable by other users. Parent directories are created.
+pub fn write_owner_only(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+    file.write_all(contents)?;
+    // An existing file keeps its old mode on open; tighten it explicitly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Unix permission bits of `path` (`None` on other platforms or if missing).
+pub fn file_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| m.mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 #[cfg(unix)]
 fn enforce_owner_only_mode(path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -111,6 +154,16 @@ mod tests {
 
         let s = Secret::read_from_file(&p).unwrap();
         assert_eq!(s.expose(), "abc");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_owner_only_creates_0600_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("nested/pw");
+        write_owner_only(&p, b"secret").unwrap();
+        assert_eq!(file_mode(&p), Some(0o600));
+        assert_eq!(Secret::read_from_file(&p).unwrap().expose(), "secret");
     }
 
     #[cfg(unix)]

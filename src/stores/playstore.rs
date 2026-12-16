@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use chrono::Utc;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -42,7 +41,7 @@ async fn get_access_token(creds: &GoogleCredentials) -> Result<String> {
     let sa: ServiceAccount =
         serde_json::from_str(&sa_json).context("Failed to parse service account JSON")?;
 
-    let now = Utc::now().timestamp();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let claims = GoogleClaims {
         iss: sa.client_email.clone(),
         scope: "https://www.googleapis.com/auth/androidpublisher".to_string(),
@@ -167,11 +166,27 @@ async fn upload_bundle(
 ) -> Result<u32> {
     let file_size = std::fs::metadata(aab_path)?.len();
     let file_bytes = std::fs::read(aab_path)
-        .with_context(|| format!("Failed to read AAB: {}", aab_path.display()))?;
+        .with_context(|| format!("Failed to read artifact: {}", aab_path.display()))?;
+
+    // `build_type = "apk"` produces an APK, which must go to the `apks`
+    // endpoint — it used to be posted to `bundles`, which Play rejects.
+    let is_apk = aab_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("apk"));
+    let (collection, content_type, label) = if is_apk {
+        (
+            "apks",
+            "application/vnd.android.package-archive",
+            "upload APK",
+        )
+    } else {
+        ("bundles", "application/octet-stream", "upload AAB")
+    };
 
     let url = format!(
-        "https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/{}/edits/{}/bundles?uploadType=media",
-        package, edit_id
+        "https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/{}/edits/{}/{}?uploadType=media",
+        package, edit_id, collection
     );
 
     // NOT retried: the AAB body is large and not an idempotent upload
@@ -179,8 +194,13 @@ async fn upload_bundle(
     // re-runs the deploy.
     let res = client
         .post(&url)
-        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .header(reqwest::header::CONTENT_TYPE, content_type)
         .header(reqwest::header::CONTENT_LENGTH, file_size)
+        // The client-wide 5-minute timeout is too short for large bundles on
+        // slow links; scale with the file size (at least 10 min, +1 min/10 MB).
+        .timeout(Duration::from_secs(
+            600 + file_size / (10 * 1024 * 1024) * 60,
+        ))
         .body(file_bytes)
         .send()
         .await?;
@@ -188,7 +208,7 @@ async fn upload_bundle(
     if !res.status().is_success() {
         let status = res.status().as_u16();
         let body = res.text().await.unwrap_or_default();
-        return Err(map_upload_failure(status, body, "upload AAB").into());
+        return Err(map_upload_failure(status, body, label).into());
     }
 
     #[derive(Deserialize)]

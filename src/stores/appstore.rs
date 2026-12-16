@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use chrono::Utc;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -32,7 +31,7 @@ fn generate_jwt(creds: &AppleCredentials) -> Result<String> {
     let pem = std::fs::read(&key_path)
         .with_context(|| format!("Failed to read App Store key: {}", key_path.display()))?;
 
-    let now = Utc::now().timestamp();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let claims = AscClaims {
         iss: creds.issuer_id.clone(),
         iat: now,
@@ -227,6 +226,14 @@ struct BetaGroupsResponse {
 #[derive(Debug, Deserialize)]
 struct BetaGroupData {
     id: String,
+    #[serde(default)]
+    attributes: Option<BetaGroupAttributes>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BetaGroupAttributes {
+    #[serde(default)]
+    name: String,
 }
 
 /// Add a processed build to a named TestFlight beta group.
@@ -244,20 +251,38 @@ pub(crate) async fn add_build_to_beta_group(
     let client = asc_client(&jwt);
 
     // 1. Find the beta group by name
-    let url = format!(
-        "{}/betaGroups?filter[app]={}&filter[name]={}",
-        ASC_BASE, app_id, group_name
-    );
-    let res = send_with_retry(|| client.get(&url), "fetch beta groups").await?;
+    // Query parameters go through reqwest's encoder: group names may contain
+    // spaces, '&' or '#', which the old hand-built URL broke on.
+    let url = format!("{}/betaGroups", ASC_BASE);
+    let res = send_with_retry(
+        || {
+            client.get(&url).query(&[
+                ("filter[app]", app_id),
+                ("filter[name]", group_name),
+                ("limit", "200"),
+            ])
+        },
+        "fetch beta groups",
+    )
+    .await?;
     let groups: BetaGroupsResponse = res.json().await?;
 
-    let group_id = groups.data.first().map(|g| g.id.clone()).with_context(|| {
-        format!(
-            "TestFlight beta group \"{}\" not found in App Store Connect. \
+    // Prefer an exact name match; fall back to the first result for older
+    // responses without attributes.
+    let exact = groups
+        .data
+        .iter()
+        .find(|g| g.attributes.as_ref().is_some_and(|a| a.name == group_name));
+    let group_id = exact
+        .or(groups.data.first())
+        .map(|g| g.id.clone())
+        .with_context(|| {
+            format!(
+                "TestFlight beta group \"{}\" not found in App Store Connect. \
                  Create it first at https://appstoreconnect.apple.com",
-            group_name
-        )
-    })?;
+                group_name
+            )
+        })?;
 
     // 2. Add build to the group
     let add_url = format!("{}/betaGroups/{}/relationships/builds", ASC_BASE, group_id);
